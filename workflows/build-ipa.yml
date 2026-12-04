@@ -1,0 +1,375 @@
+name: Build ProxySHOPDHP unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v5
+
+      - name: Tìm Xcode project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT_PATH="$(
+            find . \
+              -type d \
+              -name "*.xcodeproj" \
+              -not -path "*/Pods/*" \
+              | head -n 1
+          )"
+
+          if [[ -z "$PROJECT_PATH" ]]; then
+            echo "❌ Không tìm thấy .xcodeproj"
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$PROJECT_PATH")"
+          PROJECT_FILE="$(basename "$PROJECT_PATH")"
+          PROJECT_NAME="${PROJECT_FILE%.xcodeproj}"
+
+          echo "project_path=$PROJECT_PATH" >> "$GITHUB_OUTPUT"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "project_name=$PROJECT_NAME" >> "$GITHUB_OUTPUT"
+
+          echo "Project: $PROJECT_PATH"
+          echo "Directory: $PROJECT_DIR"
+          echo "Name: $PROJECT_NAME"
+
+      - name: Chọn Xcode
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Chọn scheme
+        id: scheme
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT="${{ steps.project.outputs.project_name }}.xcodeproj"
+
+          LIST_OUTPUT="$(
+            xcodebuild \
+              -project "$PROJECT" \
+              -list
+          )"
+
+          echo "$LIST_OUTPUT"
+
+          SCHEME=""
+
+          if echo "$LIST_OUTPUT" | grep -E '^[[:space:]]+ProxySHOPDHP$' >/dev/null; then
+            SCHEME="ProxySHOPDHP"
+          elif echo "$LIST_OUTPUT" | grep -E '^[[:space:]]+3105$' >/dev/null; then
+            SCHEME="3105"
+          fi
+
+          if [[ -z "$SCHEME" ]]; then
+            SCHEME="$(
+              echo "$LIST_OUTPUT" |
+              awk '
+                /^Schemes:/ {found=1; next}
+                found && NF {
+                  gsub(/^[ \t]+|[ \t]+$/, "")
+                  print
+                }
+              ' |
+              head -n 1
+            )"
+          fi
+
+          if [[ -z "$SCHEME" ]]; then
+            echo "❌ Không tìm được scheme."
+            exit 1
+          fi
+
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+
+          echo "✅ Scheme: $SCHEME"
+
+      - name: Build Archive
+        id: archive
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        env:
+          SCHEME: ${{ steps.scheme.outputs.scheme }}
+        run: |
+          set -euo pipefail
+
+          ARCHIVE_PATH="$RUNNER_TEMP/ProxySHOPDHP.xcarchive"
+
+          rm -rf "$ARCHIVE_PATH"
+
+          echo "===== BUILD ARCHIVE ====="
+
+          xcodebuild \
+            archive \
+            -project "${{ steps.project.outputs.project_name }}.xcodeproj" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          if [[ ! -d "$ARCHIVE_PATH" ]]; then
+            echo "❌ Archive không được tạo."
+            exit 1
+          fi
+
+          echo "✅ Archive tạo thành công."
+
+      # QUAN TRỌNG:
+      # Không còn giả định app phải tên 3105.app.
+      - name: Tìm app thực tế
+        id: app
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARCHIVE_PATH="$RUNNER_TEMP/ProxySHOPDHP.xcarchive"
+
+          APP_PATH="$(
+            find \
+              "$ARCHIVE_PATH/Products/Applications" \
+              -maxdepth 1 \
+              -type d \
+              -name "*.app" \
+              | head -n 1
+          )"
+
+          if [[ -z "$APP_PATH" ]]; then
+            echo "❌ Không tìm thấy .app trong archive."
+
+            echo "===== ARCHIVE ====="
+            find "$ARCHIVE_PATH" -maxdepth 7 -print | sort
+
+            exit 1
+          fi
+
+          APP_NAME="$(basename "$APP_PATH")"
+
+          echo "app_path=$APP_PATH" >> "$GITHUB_OUTPUT"
+          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
+
+          echo "✅ APP: $APP_NAME"
+          echo "✅ PATH: $APP_PATH"
+
+      - name: Kiểm tra app
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_PATH="${{ steps.app.outputs.app_path }}"
+
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "❌ APP không tồn tại."
+            exit 1
+          fi
+
+          if [[ ! -f "$APP_PATH/Info.plist" ]]; then
+            echo "❌ Không có Info.plist."
+            exit 1
+          fi
+
+          echo "===== APP INFO ====="
+
+          echo "Bundle ID:"
+          /usr/libexec/PlistBuddy \
+            -c "Print :CFBundleIdentifier" \
+            "$APP_PATH/Info.plist"
+
+          echo
+
+          echo "Display Name:"
+          /usr/libexec/PlistBuddy \
+            -c "Print :CFBundleDisplayName" \
+            "$APP_PATH/Info.plist" \
+            || true
+
+          echo
+
+          echo "Version:"
+          /usr/libexec/PlistBuddy \
+            -c "Print :CFBundleShortVersionString" \
+            "$APP_PATH/Info.plist" \
+            || true
+
+      - name: Nhúng toàn bộ file 3105
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_PATH="${{ steps.app.outputs.app_path }}"
+
+          PATCH_SOURCE="${{ steps.project.outputs.project_dir }}/Patches"
+
+          # Nếu source của bạn nằm trong ThreeOneOSFive/Patches
+          if [[ ! -d "$PATCH_SOURCE" ]]; then
+            PATCH_SOURCE="${{ steps.project.outputs.project_dir }}/ThreeOneOSFive/Patches"
+          fi
+
+          if [[ ! -d "$PATCH_SOURCE" ]]; then
+            echo "❌ Không tìm thấy thư mục Patches."
+
+            echo "===== TÌM PATCHES ====="
+            find "${{ steps.project.outputs.project_dir }}" \
+              -type d \
+              -iname "Patches" \
+              -print
+
+            exit 1
+          fi
+
+          echo "Patch source:"
+          echo "$PATCH_SOURCE"
+
+          mkdir -p "$APP_PATH/Patches"
+
+          find "$PATCH_SOURCE" \
+            -maxdepth 1 \
+            -type f \
+            -name "*.310*" \
+            -exec cp -f {} "$APP_PATH/Patches/" \;
+
+          echo
+          echo "===== FILE 3105 TRONG APP ====="
+
+          find "$APP_PATH/Patches" \
+            -maxdepth 1 \
+            -type f \
+            -name "*.310*" \
+            -print \
+            | sort
+
+          PATCH_COUNT="$(
+            find "$APP_PATH/Patches" \
+              -maxdepth 1 \
+              -type f \
+              -name "*.310*" \
+              | wc -l \
+              | tr -d ' '
+          )"
+
+          echo
+          echo "Tổng số file .3105/.3106: $PATCH_COUNT"
+
+          if [[ "$PATCH_COUNT" -lt 1 ]]; then
+            echo "❌ Không có file .3105."
+            exit 1
+          fi
+
+          echo "✅ Đã nhúng $PATCH_COUNT file .3105 vào app."
+
+      - name: Đóng gói IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_PATH="${{ steps.app.outputs.app_path }}"
+          APP_NAME="${{ steps.app.outputs.app_name }}"
+
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "❌ APP_PATH không tồn tại:"
+            echo "$APP_PATH"
+            exit 1
+          fi
+
+          PAYLOAD_DIR="$RUNNER_TEMP/Payload"
+          IPA_PATH="$RUNNER_TEMP/ProxySHOPDHP-unsigned.ipa"
+
+          rm -rf "$PAYLOAD_DIR"
+          rm -f "$IPA_PATH"
+
+          mkdir -p "$PAYLOAD_DIR"
+
+          # Dùng đúng app Xcode tạo ra.
+          cp -R "$APP_PATH" "$PAYLOAD_DIR/$APP_NAME"
+
+          cd "$RUNNER_TEMP"
+
+          /usr/bin/zip \
+            -qry \
+            "$IPA_PATH" \
+            Payload
+
+          mkdir -p "$GITHUB_WORKSPACE/out"
+
+          cp \
+            "$IPA_PATH" \
+            "$GITHUB_WORKSPACE/out/ProxySHOPDHP-unsigned.ipa"
+
+          echo "================================"
+          echo "✅ IPA BUILD SUCCESS"
+          echo "================================"
+
+          ls -lh \
+            "$GITHUB_WORKSPACE/out/ProxySHOPDHP-unsigned.ipa"
+
+      - name: Kiểm tra IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IPA="$GITHUB_WORKSPACE/out/ProxySHOPDHP-unsigned.ipa"
+
+          if [[ ! -f "$IPA" ]]; then
+            echo "❌ Không tìm thấy IPA."
+            exit 1
+          fi
+
+          echo "===== IPA CONTENT ====="
+
+          unzip -l "$IPA" | head -n 100
+
+          echo
+          echo "===== KIỂM TRA PATCH 3105 ====="
+
+          PATCH_COUNT="$(
+            unzip -Z1 "$IPA" |
+            grep -E '^Payload/[^/]+\.app/Patches/.*\.310[56]$' |
+            wc -l |
+            tr -d ' '
+          )"
+
+          echo "Số file patch (.3105/.3106) trong IPA: $PATCH_COUNT"
+
+          if [[ "$PATCH_COUNT" -lt 1 ]]; then
+            echo "❌ IPA không chứa file patch."
+            exit 1
+          fi
+
+          echo
+          echo "===== FINAL IPA ====="
+
+          ls -lh "$IPA"
+
+          echo
+          echo "✅ BUILD IPA THÀNH CÔNG"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProxySHOPDHP-unsigned-IPA
+          path: out/ProxySHOPDHP-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
