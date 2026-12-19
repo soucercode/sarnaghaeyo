@@ -4,7 +4,7 @@ import Foundation
 enum ServerEndpoint {
 
     /// Cổng dịch vụ license & kho patch `/patches` (6666).
-    static let licensePort = 6666
+    static let licensePort = 6060
 
     /// Cổng proxy game (cấu hình Wi-Fi / Potatso).
     static let proxyPort = 9999
@@ -13,7 +13,7 @@ enum ServerEndpoint {
         decode(hostBlob)
     }
 
-    /// `http://<ip>:6666`
+    /// `http://<ip>:6060`
     static var licenseURL: URL {
         URL(string: "http://\(host):\(licensePort)") ?? URL(string: "http://127.0.0.1:\(licensePort)")!
     }
