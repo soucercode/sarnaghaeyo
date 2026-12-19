@@ -1,0 +1,495 @@
+import CryptoKit
+import Foundation
+
+struct RemotePatchMeta: Codable, Equatable {
+    let key: String
+    let name: String
+    let fileName: String
+    let group: String
+    let size: Int64
+    let sha256: String
+    let updatedAt: String
+    let available: Bool
+    /// "3105pkg" (gói chuẩn của app) | "raw" (file gốc chưa đóng gói) | nil (server cũ)
+    let format: String?
+
+    enum CodingKeys: String, CodingKey {
+        case key, name, group, size, sha256, available, format
+        case fileName = "file_name"
+        case updatedAt = "updated_at"
+    }
+}
+
+private struct RemotePatchManifestResponse: Decodable {
+    let ok: Bool
+    let patches: [RemotePatchMeta]?
+    let error: String?
+    let message: String?
+    let shutdown: Bool?
+    let status: String?
+}
+
+private struct RemotePatchErrorResponse: Decodable {
+    let ok: Bool?
+    let error: String?
+    let message: String?
+    let shutdown: Bool?
+    let status: String?
+}
+
+enum RemotePatchError: LocalizedError, Equatable {
+    case missingKey
+    case shutdown(String)
+    case unauthorized(String)
+    case notAvailableOnServer(String)
+    case invalidFileFormat
+    /// v2.7: server báo file đang là RAW (chưa đóng gói 3105PATCH) -> app không dùng được.
+    case serverRawPackage(String)
+    case checksumMismatch
+    case serverError(String)
+    case networkError
+
+    var errorDescription: String? {
+        switch self {
+        case .missingKey:
+            return "Vui lòng kích hoạt key bản quyền trước khi tải chức năng."
+        case .shutdown(let message):
+            return message.isEmpty ? "Hệ thống đang tạm dừng." : message
+        case .unauthorized(let message):
+            return message.isEmpty ? "Key bản quyền không hợp lệ hoặc đã hết hạn." : message
+        case .notAvailableOnServer(let name):
+            return "Chưa có file của \(name) trên máy chủ."
+        case .invalidFileFormat:
+            return "Dữ liệu tải về không đúng định dạng gói patch. Gói trên máy chủ chưa được đóng gói chuẩn — hãy đóng gói lại trong app rồi upload lại."
+        case .serverRawPackage(let name):
+            return "Gói \(name) trên máy chủ đang là file gốc (RAW), chưa đóng gói chuẩn nên app không dùng được. Admin hãy đóng gói lại thành .3105 chuẩn rồi upload lại lên máy chủ."
+        case .checksumMismatch:
+            return "Dữ liệu tải về bị lỗi kiểm tra SHA-256. Vui lòng thử lại."
+        case .serverError(let message):
+            return message.isEmpty ? "Máy chủ không phản hồi hợp lệ." : message
+        case .networkError:
+            return "Không kết nối được máy chủ để tải dữ liệu."
+        }
+    }
+}
+
+/// Tải, xác minh SHA-256 và lưu cục bộ các gói `.3105` từ `server-vps`.
+enum RemotePatchStore {
+
+    private static let magic = Data("3105PATCH".utf8)
+    private static let maxDownloadBytes = 64 * 1_024 * 1_024
+    private static let lock = NSLock()
+    private static var cachedManifest: [String: RemotePatchMeta] = [:]
+
+    private struct LocalMetaRecord: Codable {
+        var sha256ByKey: [String: String]
+        var updatedAtByKey: [String: String]
+    }
+
+    static func cacheDirectory() -> URL {
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        )[0]
+        return base
+            .appendingPathComponent("Patches", isDirectory: true)
+            .appendingPathComponent("ServerCache", isDirectory: true)
+    }
+
+    static func cachedFileURL(for feature: LocalPatchFeature) -> URL {
+        cacheDirectory().appendingPathComponent("\(feature.importKey).3105")
+    }
+
+    private static func localMetaURL() -> URL {
+        cacheDirectory().appendingPathComponent("meta.json")
+    }
+
+    static func url(for feature: LocalPatchFeature) -> URL? {
+        let fileURL = cachedFileURL(for: feature)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        guard isValidPatchFile(at: fileURL) else { return nil }
+        return fileURL
+    }
+
+    static func hasCached(_ feature: LocalPatchFeature) -> Bool {
+        url(for: feature) != nil
+    }
+
+    static func cachedSHA256(for feature: LocalPatchFeature) -> String? {
+        lock.lock()
+        let record = readLocalMetaLocked()
+        lock.unlock()
+        if let saved = record.sha256ByKey[feature.importKey], !saved.isEmpty {
+            return saved
+        }
+        guard let fileURL = url(for: feature),
+              let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
+            return nil
+        }
+        let digest = sha256Hex(data)
+        saveLocalDigest(digest, updatedAt: "", for: feature.importKey)
+        return digest
+    }
+
+    static func isUpToDate(_ feature: LocalPatchFeature, expectedSHA256: String?) -> Bool {
+        guard hasCached(feature) else { return false }
+        guard let expected = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !expected.isEmpty else {
+            return true
+        }
+        guard let current = cachedSHA256(for: feature)?.lowercased() else {
+            return false
+        }
+        return current == expected
+    }
+
+    static func latestManifestSnapshot() -> [String: RemotePatchMeta] {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedManifest
+    }
+
+    static func removeCached(_ feature: LocalPatchFeature) {
+        let fileURL = cachedFileURL(for: feature)
+        try? FileManager.default.removeItem(at: fileURL)
+        lock.lock()
+        var record = readLocalMetaLocked()
+        record.sha256ByKey.removeValue(forKey: feature.importKey)
+        record.updatedAtByKey.removeValue(forKey: feature.importKey)
+        writeLocalMetaLocked(record)
+        lock.unlock()
+        PatchAssetLoader.invalidateCache()
+        LocalPatchEngine.invalidateInfoCache()
+    }
+
+    static func clearAllCached() {
+        try? FileManager.default.removeItem(at: cacheDirectory())
+        lock.lock()
+        cachedManifest = [:]
+        lock.unlock()
+        PatchAssetLoader.invalidateCache()
+        LocalPatchEngine.invalidateInfoCache()
+    }
+
+    static func fetchManifest(
+        key: String,
+        deviceID: String,
+        token: String?
+    ) async throws -> [String: RemotePatchMeta] {
+        let cleanedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedKey.isEmpty else {
+            throw RemotePatchError.missingKey
+        }
+
+        var request = URLRequest(url: ServerEndpoint.patchManifestURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        applyAuthHeaders(&request, key: cleanedKey, deviceID: deviceID, token: token)
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            throw RemotePatchError.networkError
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw RemotePatchError.serverError("Phản hồi không hợp lệ từ máy chủ.")
+        }
+
+        try validateHTTPStatus(http.statusCode, data: data, featureName: "manifest")
+
+        let decoded: RemotePatchManifestResponse
+        do {
+            decoded = try JSONDecoder().decode(RemotePatchManifestResponse.self, from: data)
+        } catch {
+            throw RemotePatchError.serverError("Không đọc được danh sách patch từ máy chủ.")
+        }
+
+        if decoded.shutdown == true {
+            throw RemotePatchError.shutdown(decoded.error ?? decoded.message ?? "")
+        }
+        guard decoded.ok else {
+            throw RemotePatchError.unauthorized(decoded.error ?? decoded.message ?? "")
+        }
+
+        var map: [String: RemotePatchMeta] = [:]
+        for item in decoded.patches ?? [] {
+            map[item.key] = item
+        }
+
+        lock.lock()
+        cachedManifest = map
+        lock.unlock()
+        return map
+    }
+
+    @discardableResult
+    static func download(
+        feature: LocalPatchFeature,
+        expectedSHA256: String? = nil,
+        updatedAt: String = "",
+        key: String,
+        deviceID: String,
+        token: String?
+    ) async throws -> URL {
+        let cleanedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedKey.isEmpty else {
+            throw RemotePatchError.missingKey
+        }
+
+        var request = URLRequest(url: ServerEndpoint.patchDownloadURL(key: feature.importKey))
+        request.httpMethod = "GET"
+        request.timeoutInterval = 45
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        applyAuthHeaders(&request, key: cleanedKey, deviceID: deviceID, token: token)
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            throw RemotePatchError.networkError
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw RemotePatchError.serverError("Phản hồi không hợp lệ từ máy chủ.")
+        }
+
+        try validateHTTPStatus(http.statusCode, data: data, featureName: feature.displayName)
+
+        guard !data.isEmpty, data.count <= maxDownloadBytes else {
+            throw RemotePatchError.invalidFileFormat
+        }
+
+        let actualSHA = sha256Hex(data).lowercased()
+
+        if let headerSHA = http.value(forHTTPHeaderField: "X-Patch-SHA256")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !headerSHA.isEmpty,
+           actualSHA != headerSHA {
+            throw RemotePatchError.checksumMismatch
+        }
+
+        if let expected = expectedSHA256?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !expected.isEmpty,
+           actualSHA != expected {
+            throw RemotePatchError.checksumMismatch
+        }
+
+        let decoded = PatchResourceObfuscator.decode(data)
+        guard decoded.starts(with: magic) else {
+            throw RemotePatchError.invalidFileFormat
+        }
+
+        let dir = cacheDirectory()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        excludeFromBackup(dir)
+
+        let destination = cachedFileURL(for: feature)
+        try data.write(to: destination, options: .atomic)
+        excludeFromBackup(destination)
+
+        guard let readBack = try? Data(contentsOf: destination, options: .mappedIfSafe),
+              sha256Hex(readBack).lowercased() == actualSHA else {
+            try? FileManager.default.removeItem(at: destination)
+            throw RemotePatchError.checksumMismatch
+        }
+
+        saveLocalDigest(actualSHA, updatedAt: updatedAt, for: feature.importKey)
+        PatchAssetLoader.invalidateCache()
+        LocalPatchEngine.invalidateInfoCache()
+        return destination
+    }
+
+    @discardableResult
+    static func ensureAvailable(
+        _ definition: LocalPatchDefinition,
+        key: String,
+        deviceID: String,
+        token: String?,
+        forceRefresh: Bool = false
+    ) async throws -> URL {
+        if !forceRefresh, let imported = PatchImportStore.url(for: definition.feature) {
+            return imported
+        }
+
+        var meta = latestManifestSnapshot()[definition.feature.importKey]
+        if forceRefresh || meta == nil {
+            if let fresh = try? await fetchManifest(key: key, deviceID: deviceID, token: token) {
+                meta = fresh[definition.feature.importKey]
+            }
+        }
+
+        if !forceRefresh,
+           let cached = url(for: definition.feature),
+           isUpToDate(definition.feature, expectedSHA256: meta?.sha256) {
+            return cached
+        }
+
+        if let meta, !meta.available {
+            if let cached = url(for: definition.feature) {
+                return cached
+            }
+            throw RemotePatchError.notAvailableOnServer(definition.displayName)
+        }
+
+        // v2.7: server đã nhận diện được định dạng. Nếu là RAW thì dừng ngay,
+        // báo rõ cho người dùng thay vì tải xong mới báo sai định dạng.
+        if let meta, (meta.format ?? "").lowercased() == "raw" {
+            if let cached = url(for: definition.feature),
+               isUpToDate(definition.feature, expectedSHA256: meta.sha256) {
+                return cached
+            }
+            throw RemotePatchError.serverRawPackage(definition.displayName)
+        }
+
+        do {
+            return try await download(
+                feature: definition.feature,
+                expectedSHA256: meta?.sha256,
+                updatedAt: meta?.updatedAt ?? "",
+                key: key,
+                deviceID: deviceID,
+                token: token
+            )
+        } catch let error as RemotePatchError {
+            if case .networkError = error, !forceRefresh, let cached = url(for: definition.feature) {
+                return cached
+            }
+            throw error
+        }
+    }
+
+    @discardableResult
+    static func downloadAll(
+        for definitions: [LocalPatchDefinition],
+        key: String,
+        deviceID: String,
+        token: String?,
+        onProgress: (@MainActor (Int, Int) -> Void)? = nil
+    ) async throws -> Int {
+        let manifest = try await fetchManifest(key: key, deviceID: deviceID, token: token)
+
+        let targets = definitions.filter { definition in
+            guard let meta = manifest[definition.feature.importKey], meta.available else {
+                return false
+            }
+            return !isUpToDate(definition.feature, expectedSHA256: meta.sha256)
+        }
+
+        guard !targets.isEmpty else { return 0 }
+
+        var downloaded = 0
+        let total = targets.count
+
+        for (index, definition) in targets.enumerated() {
+            if let onProgress {
+                await onProgress(index + 1, total)
+            }
+            let meta = manifest[definition.feature.importKey]
+            _ = try await download(
+                feature: definition.feature,
+                expectedSHA256: meta?.sha256,
+                updatedAt: meta?.updatedAt ?? "",
+                key: key,
+                deviceID: deviceID,
+                token: token
+            )
+            downloaded += 1
+        }
+
+        return downloaded
+    }
+
+    private static func applyAuthHeaders(
+        _ request: inout URLRequest,
+        key: String,
+        deviceID: String,
+        token: String?
+    ) {
+        request.setValue(key, forHTTPHeaderField: "X-License-Key")
+        request.setValue(deviceID, forHTTPHeaderField: "X-Device-UDID")
+        if let token, !token.isEmpty {
+            request.setValue(token, forHTTPHeaderField: "X-License-Token")
+        }
+    }
+
+    private static func validateHTTPStatus(
+        _ statusCode: Int,
+        data: Data,
+        featureName: String
+    ) throws {
+        guard !(200...299).contains(statusCode) else { return }
+
+        let parsed = try? JSONDecoder().decode(RemotePatchErrorResponse.self, from: data)
+        let message = parsed?.error ?? parsed?.message ?? ""
+
+        if statusCode == 423 || parsed?.shutdown == true {
+            throw RemotePatchError.shutdown(message)
+        }
+        if statusCode == 401 || statusCode == 403 {
+            throw RemotePatchError.unauthorized(message)
+        }
+        if statusCode == 404 {
+            throw RemotePatchError.notAvailableOnServer(featureName)
+        }
+        throw RemotePatchError.serverError(message)
+    }
+
+    private static func isValidPatchFile(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        let prefix: Data
+        if #available(iOS 13.4, *) {
+            prefix = (try? handle.read(upToCount: 16)) ?? Data()
+        } else {
+            prefix = handle.readData(ofLength: 16)
+        }
+        guard prefix.count >= magic.count else { return false }
+        return PatchResourceObfuscator.decode(prefix).starts(with: magic)
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+    }
+
+    private static func readLocalMetaLocked() -> LocalMetaRecord {
+        guard let data = try? Data(contentsOf: localMetaURL()),
+              let record = try? JSONDecoder().decode(LocalMetaRecord.self, from: data) else {
+            return LocalMetaRecord(sha256ByKey: [:], updatedAtByKey: [:])
+        }
+        return record
+    }
+
+    private static func writeLocalMetaLocked(_ record: LocalMetaRecord) {
+        let dir = cacheDirectory()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(record) {
+            try? data.write(to: localMetaURL(), options: .atomic)
+        }
+    }
+
+    private static func saveLocalDigest(_ sha256: String, updatedAt: String, for key: String) {
+        lock.lock()
+        var record = readLocalMetaLocked()
+        record.sha256ByKey[key] = sha256
+        if !updatedAt.isEmpty {
+            record.updatedAtByKey[key] = updatedAt
+        }
+        writeLocalMetaLocked(record)
+        lock.unlock()
+    }
+}
