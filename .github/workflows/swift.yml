@@ -1,4 +1,4 @@
-name: Build ProxySHOPDHP unsigned IPA
+name: Build RezzV unsigned IPA
 
 on:
   workflow_dispatch:
@@ -138,8 +138,6 @@ jobs:
 
           echo "✅ Archive tạo thành công."
 
-      # QUAN TRỌNG:
-      # Không còn giả định app phải tên 3105.app.
       - name: Tìm app thực tế
         id: app
         shell: bash
@@ -214,71 +212,29 @@ jobs:
             "$APP_PATH/Info.plist" \
             || true
 
-      - name: Nhúng toàn bộ file 3105
+      - name: Đảm bảo sạch file 3105 trong app (tải từ server-vps)
         shell: bash
         run: |
           set -euo pipefail
 
           APP_PATH="${{ steps.app.outputs.app_path }}"
 
-          PATCH_SOURCE="${{ steps.project.outputs.project_dir }}/Patches"
+          rm -rf "$APP_PATH/Patches"
 
-          # Nếu source của bạn nằm trong ThreeOneOSFive/Patches
-          if [[ ! -d "$PATCH_SOURCE" ]]; then
-            PATCH_SOURCE="${{ steps.project.outputs.project_dir }}/ThreeOneOSFive/Patches"
-          fi
-
-          if [[ ! -d "$PATCH_SOURCE" ]]; then
-            echo "❌ Không tìm thấy thư mục Patches."
-
-            echo "===== TÌM PATCHES ====="
-            find "${{ steps.project.outputs.project_dir }}" \
-              -type d \
-              -iname "Patches" \
-              -print
-
-            exit 1
-          fi
-
-          echo "Patch source:"
-          echo "$PATCH_SOURCE"
-
-          mkdir -p "$APP_PATH/Patches"
-
-          find "$PATCH_SOURCE" \
-            -maxdepth 1 \
-            -type f \
-            -name "*.310*" \
-            -exec cp -f {} "$APP_PATH/Patches/" \;
-
-          echo
-          echo "===== FILE 3105 TRONG APP ====="
-
-          find "$APP_PATH/Patches" \
-            -maxdepth 1 \
-            -type f \
-            -name "*.310*" \
-            -print \
-            | sort
-
-          PATCH_COUNT="$(
-            find "$APP_PATH/Patches" \
-              -maxdepth 1 \
+          LEAKED="$(
+            find "$APP_PATH" \
               -type f \
-              -name "*.310*" \
-              | wc -l \
-              | tr -d ' '
+              \( -name "*.3105" -o -name "*.3106" \) \
+              2>/dev/null || true
           )"
 
-          echo
-          echo "Tổng số file .3105/.3106: $PATCH_COUNT"
-
-          if [[ "$PATCH_COUNT" -lt 1 ]]; then
-            echo "❌ Không có file .3105."
+          if [[ -n "$LEAKED" ]]; then
+            echo "❌ Phát hiện file .3105/.3106 bị nhúng trong app:"
+            echo "$LEAKED"
             exit 1
           fi
 
-          echo "✅ Đã nhúng $PATCH_COUNT file .3105 vào app."
+          echo "✅ App bundle sạch 100% — không có thư mục Patches hay file .3105."
 
       - name: Đóng gói IPA
         shell: bash
@@ -302,7 +258,6 @@ jobs:
 
           mkdir -p "$PAYLOAD_DIR"
 
-          # Dùng đúng app Xcode tạo ra.
           cp -R "$APP_PATH" "$PAYLOAD_DIR/$APP_NAME"
 
           cd "$RUNNER_TEMP"
@@ -342,19 +297,18 @@ jobs:
           unzip -l "$IPA" | head -n 100
 
           echo
-          echo "===== KIỂM TRA PATCH 3105 ====="
+          echo "===== KIỂM TRA SẠCH PATCH 3105 ====="
 
           PATCH_COUNT="$(
-            unzip -Z1 "$IPA" |
-            grep -E '^Payload/[^/]+\.app/Patches/.*\.310[56]$' |
+            (unzip -Z1 "$IPA" | grep -E '(\.310[56]$|/Patches/)' || true) |
             wc -l |
             tr -d ' '
           )"
 
           echo "Số file patch (.3105/.3106) trong IPA: $PATCH_COUNT"
 
-          if [[ "$PATCH_COUNT" -lt 1 ]]; then
-            echo "❌ IPA không chứa file patch."
+          if [[ "$PATCH_COUNT" -gt 0 ]]; then
+            echo "❌ IPA vẫn còn chứa file .3105/.3106 hoặc thư mục Patches!"
             exit 1
           fi
 
@@ -364,7 +318,7 @@ jobs:
           ls -lh "$IPA"
 
           echo
-          echo "✅ BUILD IPA THÀNH CÔNG"
+          echo "✅ BUILD IPA THÀNH CÔNG (SẠCH FILE 3105)"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
